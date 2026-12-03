@@ -2,11 +2,23 @@ import { PluggyClient, ApiError } from "./client.js";
 import { Storage, type Resource } from "./storage.js";
 import { AppError, type JsonObject } from "./types.js";
 
+export interface SyncProgress {
+  resource: Resource;
+  completed: number;
+  total: number;
+}
+
 export class Synchronizer {
   private running?: Promise<JsonObject>;
+  private completed = 0;
+  private total = 0;
   constructor(
     readonly client: PluggyClient,
     readonly storage: Storage,
+    private options: {
+      since?: string;
+      notify?: (progress: SyncProgress) => void;
+    } = {},
   ) {}
 
   async sync(itemIds?: string[], retryEvents = false): Promise<JsonObject> {
@@ -34,6 +46,8 @@ export class Synchronizer {
     requested?: string[],
     retryEvents = false,
   ): Promise<JsonObject> {
+    this.completed = 0;
+    this.total = 0;
     const results: JsonObject[] = [];
     await this.storage.withSyncLock(async () => {
       const registered = await this.storage.itemIds();
@@ -77,7 +91,20 @@ export class Synchronizer {
       load: () => Promise<JsonObject[]>,
     ) => {
       const scope = { resource, parentId, itemId };
+      this.total++;
+      this.options.notify?.({
+        resource,
+        completed: this.completed,
+        total: this.total,
+      });
       try {
+        const cached = this.options.since
+          ? await this.storage.completedSnapshot(scope, this.options.since)
+          : undefined;
+        if (cached !== undefined) {
+          counts[resource] = (counts[resource] ?? 0) + cached.length;
+          return cached;
+        }
         const rows = await load();
         await this.storage.snapshot(scope, rows);
         counts[resource] = (counts[resource] ?? 0) + rows.length;
@@ -92,6 +119,13 @@ export class Synchronizer {
         await this.storage.failed(scope, code);
         errors.push({ resource, parentId, code });
         return undefined;
+      } finally {
+        this.completed++;
+        this.options.notify?.({
+          resource,
+          completed: this.completed,
+          total: this.total,
+        });
       }
     };
     const item = await capture("items", itemId, async () => [

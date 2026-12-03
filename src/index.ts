@@ -33,11 +33,42 @@ async function main(): Promise<void> {
       "INVALID_CONFIG",
       "Worker mode requires DATABASE_URL and a webhook port or sync interval.",
     );
-  const client = new PluggyClient(config);
+  const report = (progress: object) => {
+    if (command === "sync" && process.env.PLUGGY_SYNC_PROGRESS === "true")
+      process.stderr.write("PLUGGY_SYNC " + JSON.stringify(progress) + "\n");
+  };
+  const since = process.env.PLUGGY_SYNC_SINCE;
+  if (since && !Number.isFinite(Date.parse(since)))
+    throw new AppError(
+      "INVALID_CONFIG",
+      "PLUGGY_SYNC_SINCE must be an ISO timestamp.",
+    );
+  const client = new PluggyClient(
+    config,
+    fetch,
+    command === "sync" || command === "worker"
+      ? {
+          intervalMs: 250,
+          retries: 8,
+          notify: report,
+        }
+      : undefined,
+  );
   const storage = config.databaseUrl
     ? new Storage(config.databaseUrl, config.namespace)
     : undefined;
-  const sync = storage ? new Synchronizer(client, storage) : undefined;
+  const sync = storage
+    ? new Synchronizer(
+        client,
+        storage,
+        command === "sync"
+          ? {
+              since,
+              notify: (progress) => report({ kind: "progress", ...progress }),
+            }
+          : {},
+      )
+    : undefined;
   if (command === "sync") {
     if (!storage)
       throw new AppError(

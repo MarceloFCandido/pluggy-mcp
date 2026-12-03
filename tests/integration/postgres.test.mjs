@@ -81,6 +81,37 @@ async function mcp(t, storage, fetcher) {
   return client;
 }
 
+test("resume reuses only complete, healthy snapshots committed during this job", async (t) => {
+  const storage = await database(t);
+  const other = await database(t);
+  const since = new Date(Date.now() - 1000).toISOString();
+  assert.equal(await storage.completedSnapshot(scope, since), undefined);
+  await storage.snapshot(scope, [transaction()]);
+  assert.deepEqual(await storage.completedSnapshot(scope, since), [
+    transaction(),
+  ]);
+  assert.equal(await other.completedSnapshot(scope, since), undefined);
+  assert.equal(
+    await storage.completedSnapshot({ ...scope, itemId: randomUUID() }, since),
+    undefined,
+  );
+  assert.equal(
+    await storage.completedSnapshot(
+      scope,
+      new Date(Date.now() + 60_000).toISOString(),
+    ),
+    undefined,
+  );
+  await storage.failed(scope, "HTTP_503");
+  assert.equal(await storage.completedSnapshot(scope, since), undefined);
+  await storage.snapshot(scope, [transaction()]);
+  await storage.invalidate();
+  assert.equal(await storage.completedSnapshot(scope, since), undefined);
+  const empty = { resource: "consents", parentId: itemId, itemId };
+  await storage.snapshot(empty, []);
+  assert.deepEqual(await storage.completedSnapshot(empty, since), []);
+});
+
 test("a full snapshot retires vanished pending entries while retaining posted history", async (t) => {
   const storage = await database(t);
   const old = transaction({ id: randomUUID(), date: "2025-01-01", amount: 10 });

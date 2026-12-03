@@ -28,13 +28,33 @@ export class ApiError extends AppError {
   }
 }
 
+export type RequestProgress =
+  | { kind: "request"; operation: string }
+  | {
+      kind: "waiting";
+      operation: string;
+      reason: "rate_limit" | "network";
+      retryAt: string;
+    };
+
+export interface RequestPolicy {
+  intervalMs: number;
+  retries: number;
+  notify: (progress: RequestProgress) => void;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<unknown>;
+}
+
 export class PluggyClient {
   private token?: { value: string; expiresAt: number };
   private authenticating?: Promise<string>;
+  private lanes = new Map<string, Promise<void>>();
+  private nextRequest = new Map<string, number>();
 
   constructor(
     readonly config: Config,
     private fetcher: typeof fetch = fetch,
+    private policy?: RequestPolicy,
   ) {}
 
   private async apiKey(): Promise<string> {
@@ -89,15 +109,25 @@ export class PluggyClient {
         `Pluggy request failed or timed out for ${operationId}. Writes are not retried automatically; check their status before retrying.`,
       );
     }
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch {
+      throw new AppError(
+        "REQUEST_FAILED",
+        `Pluggy response was interrupted for ${operationId}.`,
+      );
+    }
     let body: any;
     try {
       body = text ? JSON.parse(text) : null;
     } catch {
-      throw new AppError(
-        "INVALID_RESPONSE",
-        `Pluggy returned a non-JSON response (HTTP ${response.status}) for ${operationId}.`,
-      );
+      if (response.ok)
+        throw new AppError(
+          "INVALID_RESPONSE",
+          `Pluggy returned a non-JSON response (HTTP ${response.status}) for ${operationId}.`,
+        );
+      body = null;
     }
     if (!response.ok) {
       // Never echo raw requests, tokens, credentials, or upstream error bodies containing personal data.
@@ -106,13 +136,45 @@ export class PluggyClient {
         code: body?.codeDescription ?? body?.code,
         requestId: response.headers.get("x-request-id"),
         retryAfter: response.headers.get("retry-after"),
+        rateLimitReset: response.headers.get("ratelimit-reset"),
       };
       throw new ApiError(response.status, operationId, details);
     }
     return body;
   }
 
+  private async pace(op: Operation): Promise<void> {
+    if (!this.policy || op.method !== "GET") return;
+    const key = `${op.service}:${op.path.replace(/\/\{id\}$/, "")}`;
+    const now = this.policy.now ?? Date.now;
+    const wait = (this.nextRequest.get(key) ?? 0) - now();
+    if (wait > 0) await (this.policy.sleep ?? delay)(wait);
+    this.nextRequest.set(key, now() + this.policy.intervalMs);
+  }
+
   async request(
+    operation: Operation | string,
+    args: Arguments = {},
+  ): Promise<any> {
+    const op =
+      typeof operation === "string" ? operationById.get(operation) : operation;
+    if (!op)
+      throw new AppError("UNKNOWN_OPERATION", "Unknown Pluggy operation.");
+    if (!this.policy || op.method !== "GET") return this.requestNow(op, args);
+    const key = `${op.service}:${op.path.replace(/\/\{id\}$/, "")}`;
+    const previous = this.lanes.get(key) ?? Promise.resolve();
+    const request = previous.then(() => this.requestNow(op, args));
+    this.lanes.set(
+      key,
+      request.then(
+        () => {},
+        () => {},
+      ),
+    );
+    return request;
+  }
+
+  private async requestNow(
     operation: Operation | string,
     args: Arguments = {},
   ): Promise<any> {
@@ -153,17 +215,20 @@ export class PluggyClient {
     let refresh = false;
     for (let attempt = 0; ; attempt++) {
       const headers: Record<string, string> = { Accept: "application/json" };
-      if (op.service === "api") headers["X-API-KEY"] = await this.apiKey();
-      if (op.service === "enrichment") {
-        if (!this.config.enrichmentApiKey)
-          throw new AppError(
-            "ENRICHMENT_NOT_CONFIGURED",
-            "Set PLUGGY_ENRICHMENT_API_KEY for the separately authenticated enrichment product.",
-          );
-        headers["X-API-KEY"] = this.config.enrichmentApiKey;
-      }
-      if (args.body !== undefined) headers["Content-Type"] = "application/json";
       try {
+        if (op.service === "api") headers["X-API-KEY"] = await this.apiKey();
+        if (op.service === "enrichment") {
+          if (!this.config.enrichmentApiKey)
+            throw new AppError(
+              "ENRICHMENT_NOT_CONFIGURED",
+              "Set PLUGGY_ENRICHMENT_API_KEY for the separately authenticated enrichment product.",
+            );
+          headers["X-API-KEY"] = this.config.enrichmentApiKey;
+        }
+        if (args.body !== undefined)
+          headers["Content-Type"] = "application/json";
+        await this.pace(op);
+        this.policy?.notify({ kind: "request", operation: op.id });
         return await this.send(
           url.toString(),
           {
@@ -187,19 +252,43 @@ export class PluggyClient {
           refresh = true;
           continue;
         }
+        const transient =
+          (error instanceof ApiError &&
+            [408, 429, 500, 502, 503, 504].includes(error.status)) ||
+          (error instanceof AppError && error.code === "REQUEST_FAILED");
         if (
           op.method === "GET" &&
-          error instanceof ApiError &&
-          [429, 502, 503, 504].includes(error.status) &&
-          attempt < 2
+          transient &&
+          attempt < (this.policy?.retries ?? 2)
         ) {
-          const retryAfter = Number((error.details as JsonObject).retryAfter);
-          await delay(
-            Math.min(
-              5_000,
-              retryAfter > 0 ? retryAfter * 1000 : 250 * 2 ** attempt,
-            ),
-          );
+          const now = this.policy?.now ?? Date.now;
+          const details =
+            error instanceof ApiError &&
+            typeof error.details === "object" &&
+            error.details !== null
+              ? error.details
+              : {};
+          const retryAfter =
+            "retryAfter" in details ? details.retryAfter : undefined;
+          const reset =
+            "rateLimitReset" in details ? Number(details.rateLimitReset) : 0;
+          const seconds = Number(retryAfter);
+          const date =
+            typeof retryAfter === "string" ? Date.parse(retryAfter) : NaN;
+          const rateLimited = error instanceof ApiError && error.status === 429;
+          const wait =
+            Math.max(
+              Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0,
+              Number.isFinite(date) ? date - now() : 0,
+              Number.isFinite(reset) && reset > 0 ? reset * 1000 : 0,
+            ) || (rateLimited ? 60_000 : Math.min(30_000, 1000 * 2 ** attempt));
+          this.policy?.notify({
+            kind: "waiting",
+            operation: op.id,
+            reason: rateLimited ? "rate_limit" : "network",
+            retryAt: new Date(now() + wait).toISOString(),
+          });
+          await (this.policy?.sleep ?? delay)(wait);
           continue;
         }
         throw error;

@@ -113,6 +113,10 @@ npm run sync
 
 Exit code `0` means the attempted collections succeeded and no events remain pending, `2` means an incomplete result, and `1` means setup or execution failed. You can schedule this command with your normal scheduler.
 
+CLI sync and worker imports serialize GET requests to the same endpoint and space them at least 250 ms apart. Temporary network errors, HTTP 408/429, and supported 5xx responses retry up to eight times per request. Retries honor `Retry-After` (seconds or HTTP date) and `RateLimit-Reset`; a 429 without a usable header waits 60 seconds. Other temporary failures use exponential delays. Pagination resumes at the failed request, and a collection commits only after every page succeeds. These limits apply within one process; other clients sharing the IP can still trigger throttling.
+
+For a supervisor such as FC Finances, `PLUGGY_SYNC_PROGRESS=true` emits `PLUGGY_SYNC ` JSON lines on stderr with collection progress, request activity, or the next automatic retry time. Stdout remains the final JSON result. Set `PLUGGY_SYNC_SINCE` to the original job's start timestamp when retrying or resuming that same job. Complete, error-free collections committed since then are read from PostgreSQL, including empty collections; unfinished or invalidated collections are fetched again. This timestamp is a local resume checkpoint, not an upstream date filter. Omit it for a fresh import. The supervisor must preserve the job identity and enforce its own overall deadline.
+
 For periodic imports, run a worker under your process supervisor:
 
 ```bash

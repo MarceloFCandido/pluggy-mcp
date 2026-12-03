@@ -104,6 +104,27 @@ export class Storage {
     );
   }
 
+  async completedSnapshot(
+    scope: Scope,
+    since: string,
+  ): Promise<JsonObject[] | undefined> {
+    const { rows } = await this.pool.query(
+      `SELECT 1 FROM pluggy_mcp.sync_scopes
+       WHERE application_id=$1 AND resource=$2 AND parent_id=$3 AND item_id=$4
+         AND complete AND last_error IS NULL AND synced_at >= $5::timestamptz`,
+      [this.namespace, scope.resource, scope.parentId, scope.itemId, since],
+    );
+    if (!rows.length) return undefined;
+    return (
+      await this.pool.query(
+        `SELECT data FROM pluggy_mcp.records
+       WHERE application_id=$1 AND resource=$2 AND parent_id=$3 AND item_id=$4
+         AND deleted_at IS NULL ORDER BY id`,
+        [this.namespace, scope.resource, scope.parentId, scope.itemId],
+      )
+    ).rows.map((row) => row.data);
+  }
+
   async initialize(): Promise<void> {
     const client = await this.pool.connect();
     try {
